@@ -1,5 +1,7 @@
 import os
 import re
+import queue
+import threading
 import streamlit as st
 from fpdf import FPDF
 from duckduckgo_search import DDGS
@@ -48,30 +50,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ------------------------------------------------------------------
-# 2. CUSTOM FREE SEARCH TOOL (DuckDuckGo)
-# ------------------------------------------------------------------
-@tool("DuckDuckGo Search")
-def duckduckgo_search(query: str) -> str:
-    """Searches the web using DuckDuckGo and returns relevant titles, snippets, and URLs."""
-    try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=6))
-        if not results:
-            return "No relevant search results found."
-
-        formatted = []
-        for r in results:
-            formatted.append(
-                f"Title: {r.get('title')}\n"
-                f"URL: {r.get('href')}\n"
-                f"Summary: {r.get('body')}\n"
-            )
-        return "\n---\n".join(formatted)
-    except Exception as e:
-        return f"Search encountered an error: {str(e)}"
-
-# ------------------------------------------------------------------
-# 3. CREWAI RUNNER WITH MULTI-MODEL GEMINI FALLBACK
+# 2. CREWAI RUNNER WITH LIVE PROGRESS QUEUE & GEMINI FALLBACK
 # ------------------------------------------------------------------
 PRIMARY_MODEL = "gemini/gemini-helium"
 FALLBACK_MODELS = [
@@ -79,10 +58,46 @@ FALLBACK_MODELS = [
     "gemini/gemini-3.8-flash",
 ]
 
-def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
+def build_search_tool(event_queue: queue.Queue):
+    """Creates a DuckDuckGo tool that pushes live search events to the UI queue."""
+    @tool("DuckDuckGo Search")
+    def duckduckgo_search(query: str) -> str:
+        """Searches the web using DuckDuckGo and returns relevant titles, snippets, and URLs."""
+        event_queue.put({"type": "search_start", "query": query})
+        try:
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=6))
+            if not results:
+                event_queue.put({"type": "search_done", "query": query, "count": 0})
+                return "No relevant search results found."
+
+            event_queue.put({"type": "search_done", "query": query, "count": len(results)})
+            formatted = []
+            for r in results:
+                formatted.append(
+                    f"Title: {r.get('title')}\n"
+                    f"URL: {r.get('href')}\n"
+                    f"Summary: {r.get('body')}\n"
+                )
+            return "\n---\n".join(formatted)
+        except Exception as e:
+            event_queue.put({"type": "search_error", "query": query, "error": str(e)})
+            return f"Search encountered an error: {str(e)}"
+
+    return duckduckgo_search
+
+def run_research_crew(
+    topic: str,
+    tone: str,
+    api_key: str,
+    model_name: str,
+    event_queue: queue.Queue,
+):
     """Initializes and runs the single-agent CrewAI researcher."""
     os.environ["GEMINI_API_KEY"] = api_key
     os.environ["GOOGLE_API_KEY"] = api_key
+
+    search_tool = build_search_tool(event_queue)
 
     llm = LLM(
         model=model_name,
@@ -99,7 +114,7 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
             "'tapestry', 'testament', 'landscape', 'crucial', 'in conclusion', or 'ever-evolving'. "
             "You write with varied sentence lengths, concrete facts, natural transitions, and a clear point of view."
         ),
-        tools=[duckduckgo_search],
+        tools=[search_tool],
         llm=llm,
         verbose=False,
         allow_delegation=False,
@@ -130,7 +145,7 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
     return crew.kickoff()
 
 # ------------------------------------------------------------------
-# 4. PDF GENERATOR (fpdf2, safe ASCII/Latin-1 normalization)
+# 3. PDF GENERATOR (fpdf2, safe ASCII/Latin-1 normalization)
 # ------------------------------------------------------------------
 def _pdf_safe_text(text: str) -> str:
     replacements = {
@@ -190,7 +205,7 @@ def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     return bytes(output) if isinstance(output, (bytearray, bytes)) else output.encode("latin-1")
 
 # ------------------------------------------------------------------
-# 5. SIDEBAR (API Key & Settings)
+# 4. SIDEBAR (API Key & Settings)
 # ------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Settings")
@@ -226,7 +241,7 @@ with st.sidebar:
     st.caption("📄 Export: PDF + Markdown")
 
 # ------------------------------------------------------------------
-# 6. MAIN UI
+# 5. MAIN UI
 # ------------------------------------------------------------------
 st.markdown('<div class="main-title">Helium Research Agent</div>', unsafe_allow_html=True)
 st.markdown(
@@ -244,7 +259,7 @@ with col2:
     start_btn = st.button("🚀 Generate Report", type="primary", use_container_width=True)
 
 # ------------------------------------------------------------------
-# 7. EXECUTION & MULTI-MODEL FALLBACK LOGIC
+# 6. EXECUTION WITH LIVE PROGRESS BAR & FALLBACK
 # ------------------------------------------------------------------
 if start_btn:
     if not api_key:
@@ -260,41 +275,94 @@ if start_btn:
         "unavailable", "not found", "not_found", "404", "unsupported", "invalid argument"
     ]
 
+    progress_bar = st.progress(5, text="Preparing research agent...")
+    live_feed = st.empty()
+    logs = []
+    search_count = 0
+
+    def render_logs():
+        if logs:
+            live_feed.info("\n\n".join(logs[-6:]))
+
     used_model = None
     result = None
 
-    with st.status("Working on your report...", expanded=True) as status:
-        for idx, candidate_model in enumerate(model_chain):
-            st.write(f"Searching DuckDuckGo and drafting with **{candidate_model}**...")
+    for idx, candidate_model in enumerate(model_chain):
+        event_queue = queue.Queue()
+        worker_state = {"done": False, "result": None, "error": None}
+
+        def worker(m=candidate_model, q=event_queue, state=worker_state):
             try:
-                result = run_research_crew(topic, writing_tone, api_key, candidate_model)
-                used_model = candidate_model
-                status.update(label=f"Report complete (via {used_model})!", state="complete", expanded=False)
-                break
-            except Exception as e:
-                error_text = str(e).lower()
-                is_last = idx == len(model_chain) - 1
-                if any(k in error_text for k in fallback_triggers) and not is_last:
-                    next_model = model_chain[idx + 1]
-                    st.warning(
-                        f"Issue on **{candidate_model}** ({e}). "
-                        f"Switching to **{next_model}**..."
-                    )
-                    continue
-                status.update(label="Research failed", state="error")
-                st.error(f"Error on `{candidate_model}`: {e}")
-                st.stop()
+                state["result"] = run_research_crew(topic, writing_tone, api_key, m, q)
+            except Exception as exc:
+                state["error"] = exc
+            finally:
+                state["done"] = True
+
+        base_progress = 15 + idx * 10
+        logs.append(f"🤖 Trying **{candidate_model}**...")
+        progress_bar.progress(min(base_progress, 40), text=f"Starting with {candidate_model}...")
+        render_logs()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        while not worker_state["done"] or not event_queue.empty():
+            try:
+                event = event_queue.get(timeout=0.25)
+                etype = event.get("type")
+                if etype == "search_start":
+                    search_count += 1
+                    q_text = event.get("query", "")
+                    pct = min(20 + search_count * 12, 78)
+                    logs.append(f"🔎 Search #{search_count}: *{q_text}*")
+                    progress_bar.progress(pct, text=f"Searching DuckDuckGo ({search_count})...")
+                    render_logs()
+                elif etype == "search_done":
+                    cnt = event.get("count", 0)
+                    logs.append(f"✅ Found {cnt} sources for *{event.get('query', '')}*")
+                    render_logs()
+                elif etype == "search_error":
+                    logs.append(f"⚠️ Search issue: {event.get('error', '')}")
+                    render_logs()
+            except queue.Empty:
+                if thread.is_alive():
+                    current_pct = min(78, max(base_progress, 25 + search_count * 10))
+                    progress_bar.progress(current_pct, text=f"Researching & drafting with {candidate_model}...")
+
+        thread.join()
+
+        if worker_state["error"] is None:
+            result = worker_state["result"]
+            used_model = candidate_model
+            progress_bar.progress(90, text="Formatting report and building PDF...")
+            break
+
+        err = worker_state["error"]
+        error_text = str(err).lower()
+        is_last = idx == len(model_chain) - 1
+        if any(k in error_text for k in fallback_triggers) and not is_last:
+            next_model = model_chain[idx + 1]
+            logs.append(f"↪️ Switching from **{candidate_model}** to **{next_model}** (limit/availability).")
+            progress_bar.progress(min(base_progress + 10, 45), text=f"Fallback to {next_model}...")
+            render_logs()
+            continue
+
+        progress_bar.progress(100, text="Research failed")
+        st.error(f"Error on `{candidate_model}`: {err}")
+        st.stop()
 
     if result:
         report_text = str(result)
-        st.success(f"Generated using `{used_model}`")
+        safe_slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
+        pdf_bytes = build_report_pdf(topic, used_model, report_text)
+        progress_bar.progress(100, text="Complete!")
+
+        st.success(f"Generated using `{used_model}` ({search_count} DuckDuckGo searches)")
 
         st.markdown('<div class="report-card">', unsafe_allow_html=True)
         st.markdown(report_text)
         st.markdown('</div>', unsafe_allow_html=True)
-
-        safe_slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
-        pdf_bytes = build_report_pdf(topic, used_model, report_text)
 
         dl_col1, dl_col2 = st.columns(2)
         with dl_col1:
@@ -314,3 +382,13 @@ if start_btn:
                 mime="text/markdown",
                 use_container_width=True,
             )
+
+### Verify It Works
+1. Replace `app.py` on GitHub and click **Reboot app** on Streamlit Cloud.
+2. Run a topic and watch the progress bar advance as `Search #1`, `Search #2`, and `Found X sources` appear in the live status box before the PDF/Markdown buttons render.
+
+<ElicitationsGroup message="Next refinements for the progress tracker:">
+  <Elicitation label="Show source URLs live" query="Update the live search feed in app.py to list the exact article titles and clickable URLs found during each DuckDuckGo search."/>
+  <Elicitation label="Add elapsed timer" query="Add a live elapsed seconds counter next to the progress bar in app.py."/>
+  <Elicitation label="Persist report on rerun" query="Store the generated report and PDF bytes in st.session_state so downloading PDF does not clear the screen."/>
+</ElicitationsGroup>
