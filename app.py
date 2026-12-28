@@ -69,9 +69,6 @@ def duckduckgo_search(query: str) -> str:
         return f"Search encountered an error: {str(e)}"
 
 # ------------------------------------------------------------------
-# 3. CREWAI RUNNER WITH AUTOMATIC GEMINI FALLBACK
-# ------------------------------------------------------------------
-# ------------------------------------------------------------------
 # 3. CREWAI RUNNER WITH MULTI-MODEL GEMINI FALLBACK
 # ------------------------------------------------------------------
 PRIMARY_MODEL = "gemini/gemini-helium"
@@ -90,7 +87,6 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
         api_key=api_key,
         temperature=0.7,
     )
-    # ... rest of Agent, Task, Crew unchanged ...
 
     researcher = Agent(
         role="Senior Investigative Journalist & Researcher",
@@ -105,7 +101,7 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
         llm=llm,
         verbose=False,
         allow_delegation=False,
-        max_iter=5
+        max_iter=5,
     )
 
     research_task = Task(
@@ -120,13 +116,13 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
             f"   - Include a brief 'Sources Referenced' section at the bottom with actual URLs from your search."
         ),
         expected_output="A clean, well-formatted Markdown report ready for publication, with natural human prose and source links.",
-        agent=researcher
+        agent=researcher,
     )
 
     crew = Crew(
         agents=[researcher],
         tasks=[research_task],
-        verbose=False
+        verbose=False,
     )
 
     return crew.kickoff()
@@ -163,7 +159,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**Model Routing**")
     st.caption(f"🟢 Primary: `{PRIMARY_MODEL}`")
-    st.caption(f"🟡 Fallback: `{FALLBACK_MODEL}` (auto-switches on limit/errors)")
+    st.caption(f"🟡 Fallbacks: `{' -> '.join(FALLBACK_MODELS)}`")
     st.caption("🌐 Search: DuckDuckGo (Free, no key needed)")
 
 # ------------------------------------------------------------------
@@ -185,7 +181,7 @@ with col2:
     start_btn = st.button("🚀 Generate Report", type="primary", use_container_width=True)
 
 # ------------------------------------------------------------------
-# 6. EXECUTION & FALLBACK LOGIC
+# 6. EXECUTION & MULTI-MODEL FALLBACK LOGIC
 # ------------------------------------------------------------------
 if start_btn:
     if not api_key:
@@ -195,37 +191,35 @@ if start_btn:
         st.warning("Please enter a research topic first.")
         st.stop()
 
-    used_model = PRIMARY_MODEL
+    model_chain = [PRIMARY_MODEL, *FALLBACK_MODELS]
+    fallback_triggers = [
+        "429", "quota", "rate", "limit", "resource_exhausted",
+        "unavailable", "not found", "not_found", "404", "unsupported", "invalid argument"
+    ]
+
+    used_model = None
     result = None
 
     with st.status("Working on your report...", expanded=True) as status:
-        st.write(f"Searching DuckDuckGo and drafting with **{PRIMARY_MODEL}**...")
-        try:
-            result = run_research_crew(topic, writing_tone, api_key, PRIMARY_MODEL)
-            status.update(label="Report complete!", state="complete", expanded=False)
-
-        except Exception as e:
-            error_text = str(e).lower()
-            fallback_triggers = [
-                "429", "quota", "rate", "limit", "resource_exhausted",
-                "unavailable", "not found", "not_found", "unsupported", "invalid argument"
-            ]
-            if any(k in error_text for k in fallback_triggers):
-                st.warning(
-                    f"Hit a limit or availability issue on **{PRIMARY_MODEL}**. "
-                    f"Automatically switching to **{FALLBACK_MODEL}**..."
-                )
-                used_model = FALLBACK_MODEL
-                try:
-                    result = run_research_crew(topic, writing_tone, api_key, FALLBACK_MODEL)
-                    status.update(label=f"Report complete (via {FALLBACK_MODEL})!", state="complete", expanded=False)
-                except Exception as fallback_err:
-                    status.update(label="Failed on both models", state="error")
-                    st.error(f"Fallback model also failed: {fallback_err}")
-                    st.stop()
-            else:
-                status.update(label="Something went wrong", state="error")
-                st.error(f"Error: {e}")
+        for idx, candidate_model in enumerate(model_chain):
+            st.write(f"Searching DuckDuckGo and drafting with **{candidate_model}**...")
+            try:
+                result = run_research_crew(topic, writing_tone, api_key, candidate_model)
+                used_model = candidate_model
+                status.update(label=f"Report complete (via {used_model})!", state="complete", expanded=False)
+                break
+            except Exception as e:
+                error_text = str(e).lower()
+                is_last = idx == len(model_chain) - 1
+                if any(k in error_text for k in fallback_triggers) and not is_last:
+                    next_model = model_chain[idx + 1]
+                    st.warning(
+                        f"Issue on **{candidate_model}** ({e}). "
+                        f"Switching to **{next_model}**..."
+                    )
+                    continue
+                status.update(label="Research failed", state="error")
+                st.error(f"Error on `{candidate_model}`: {e}")
                 st.stop()
 
     if result:
