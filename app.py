@@ -56,7 +56,7 @@ def duckduckgo_search(query: str) -> str:
             results = list(ddgs.text(query, max_results=6))
         if not results:
             return "No relevant search results found."
-        
+
         formatted = []
         for r in results:
             formatted.append(
@@ -76,7 +76,9 @@ FALLBACK_MODEL = "gemini/gemini-2.5-flash"
 
 def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
     """Initializes and runs the single-agent CrewAI researcher."""
+    # Native google-genai provider may look for either env variable
     os.environ["GEMINI_API_KEY"] = api_key
+    os.environ["GOOGLE_API_KEY"] = api_key
 
     llm = LLM(
         model=model_name,
@@ -129,8 +131,12 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
 with st.sidebar:
     st.header("⚙️ Settings")
 
-    # Automatically load from Streamlit Secrets if available, else ask user
-    secret_key = st.secrets.get("GEMINI_API_KEY", "") if hasattr(st, "secrets") else ""
+    secret_key = ""
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        secret_key = ""
+
     api_key = st.text_input(
         "Gemini API Key",
         value=secret_key,
@@ -151,7 +157,7 @@ with st.sidebar:
     st.divider()
     st.markdown("**Model Routing**")
     st.caption(f"🟢 Primary: `{PRIMARY_MODEL}`")
-    st.caption(f"🟡 Fallback: `{FALLBACK_MODEL}` (auto-switches on rate limit)")
+    st.caption(f"🟡 Fallback: `{FALLBACK_MODEL}` (auto-switches on limit/errors)")
     st.caption("🌐 Search: DuckDuckGo (Free, no key needed)")
 
 # ------------------------------------------------------------------
@@ -194,10 +200,13 @@ if start_btn:
 
         except Exception as e:
             error_text = str(e).lower()
-            # Trigger fallback on rate limit, quota, or temporary unavailability
-            if any(k in error_text for k in ["429", "quota", "rate", "limit", "resource_exhausted", "unavailable", "not found"]):
+            fallback_triggers = [
+                "429", "quota", "rate", "limit", "resource_exhausted",
+                "unavailable", "not found", "not_found", "unsupported", "invalid argument"
+            ]
+            if any(k in error_text for k in fallback_triggers):
                 st.warning(
-                    f"Hit the free limit (or availability issue) on **{PRIMARY_MODEL}**. "
+                    f"Hit a limit or availability issue on **{PRIMARY_MODEL}**. "
                     f"Automatically switching to **{FALLBACK_MODEL}**..."
                 )
                 used_model = FALLBACK_MODEL
@@ -217,12 +226,10 @@ if start_btn:
         report_text = str(result)
         st.success(f"Generated using `{used_model}`")
 
-        # Display inside a clean card
         st.markdown('<div class="report-card">', unsafe_allow_html=True)
         st.markdown(report_text)
         st.markdown('</div>', unsafe_allow_html=True)
 
-        # Download button
         st.download_button(
             label="📥 Download Report (.md)",
             data=report_text,
