@@ -1,5 +1,7 @@
 import os
+import re
 import streamlit as st
+from fpdf import FPDF
 from duckduckgo_search import DDGS
 from crewai import Agent, Task, Crew, LLM
 from crewai.tools import tool
@@ -128,7 +130,67 @@ def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
     return crew.kickoff()
 
 # ------------------------------------------------------------------
-# 4. SIDEBAR (API Key & Settings)
+# 4. PDF GENERATOR (fpdf2, safe ASCII/Latin-1 normalization)
+# ------------------------------------------------------------------
+def _pdf_safe_text(text: str) -> str:
+    replacements = {
+        "\u2014": "-",
+        "\u2013": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2022": "-",
+        "\u2026": "...",
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text.encode("latin-1", errors="replace").decode("latin-1")
+
+def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.multi_cell(0, 9, _pdf_safe_text(f"Research Report: {topic}"))
+    pdf.ln(2)
+
+    pdf.set_font("Helvetica", "I", 10)
+    pdf.set_text_color(100, 116, 139)
+    pdf.multi_cell(0, 6, _pdf_safe_text(f"Generated via: {model_used}"))
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(4)
+
+    pdf.set_font("Helvetica", "", 11)
+    for raw_line in report_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            pdf.ln(3)
+            continue
+
+        if line.startswith("### "):
+            pdf.set_font("Helvetica", "B", 12)
+            pdf.multi_cell(0, 7, _pdf_safe_text(line[4:]))
+            pdf.set_font("Helvetica", "", 11)
+        elif line.startswith("## "):
+            pdf.set_font("Helvetica", "B", 13)
+            pdf.multi_cell(0, 8, _pdf_safe_text(line[3:]))
+            pdf.set_font("Helvetica", "", 11)
+        elif line.startswith("# "):
+            pdf.set_font("Helvetica", "B", 15)
+            pdf.multi_cell(0, 9, _pdf_safe_text(line[2:]))
+            pdf.set_font("Helvetica", "", 11)
+        else:
+            clean_line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
+            clean_line = re.sub(r"\*(.*?)\*", r"\1", clean_line)
+            pdf.multi_cell(0, 6, _pdf_safe_text(clean_line))
+
+    output = pdf.output()
+    return bytes(output) if isinstance(output, (bytearray, bytes)) else output.encode("latin-1")
+
+# ------------------------------------------------------------------
+# 5. SIDEBAR (API Key & Settings)
 # ------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Settings")
@@ -161,9 +223,10 @@ with st.sidebar:
     st.caption(f"🟢 Primary: `{PRIMARY_MODEL}`")
     st.caption(f"🟡 Fallbacks: `{' -> '.join(FALLBACK_MODELS)}`")
     st.caption("🌐 Search: DuckDuckGo (Free, no key needed)")
+    st.caption("📄 Export: PDF + Markdown")
 
 # ------------------------------------------------------------------
-# 5. MAIN UI
+# 6. MAIN UI
 # ------------------------------------------------------------------
 st.markdown('<div class="main-title">Helium Research Agent</div>', unsafe_allow_html=True)
 st.markdown(
@@ -181,7 +244,7 @@ with col2:
     start_btn = st.button("🚀 Generate Report", type="primary", use_container_width=True)
 
 # ------------------------------------------------------------------
-# 6. EXECUTION & MULTI-MODEL FALLBACK LOGIC
+# 7. EXECUTION & MULTI-MODEL FALLBACK LOGIC
 # ------------------------------------------------------------------
 if start_btn:
     if not api_key:
@@ -230,10 +293,24 @@ if start_btn:
         st.markdown(report_text)
         st.markdown('</div>', unsafe_allow_html=True)
 
-        st.download_button(
-            label="📥 Download Report (.md)",
-            data=report_text,
-            file_name=f"{topic.lower().replace(' ', '_')[:35]}_report.md",
-            mime="text/markdown",
-            use_container_width=False
-        )
+        safe_slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
+        pdf_bytes = build_report_pdf(topic, used_model, report_text)
+
+        dl_col1, dl_col2 = st.columns(2)
+        with dl_col1:
+            st.download_button(
+                label="📄 Download Report (.pdf)",
+                data=pdf_bytes,
+                file_name=f"{safe_slug}_report.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+            )
+        with dl_col2:
+            st.download_button(
+                label="📥 Download Report (.md)",
+                data=report_text,
+                file_name=f"{safe_slug}_report.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
