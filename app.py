@@ -71,20 +71,26 @@ def duckduckgo_search(query: str) -> str:
 # ------------------------------------------------------------------
 # 3. CREWAI RUNNER WITH AUTOMATIC GEMINI FALLBACK
 # ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# 3. CREWAI RUNNER WITH MULTI-MODEL GEMINI FALLBACK
+# ------------------------------------------------------------------
 PRIMARY_MODEL = "gemini/gemini-helium"
-FALLBACK_MODEL = "gemini/gemini-2.5-flash"
+FALLBACK_MODELS = [
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.8-flash",
+]
 
 def run_research_crew(topic: str, tone: str, api_key: str, model_name: str):
     """Initializes and runs the single-agent CrewAI researcher."""
-    # Native google-genai provider may look for either env variable
     os.environ["GEMINI_API_KEY"] = api_key
     os.environ["GOOGLE_API_KEY"] = api_key
 
     llm = LLM(
         model=model_name,
         api_key=api_key,
-        temperature=0.7
+        temperature=0.7,
     )
+    # ... rest of Agent, Task, Crew unchanged ...
 
     researcher = Agent(
         role="Senior Investigative Journalist & Researcher",
