@@ -384,8 +384,6 @@ if start_btn:
             )
 
 ### Verify It Works
-1. Replace `app.py` on GitHub and click **Reboot app** on Streamlit Cloud.
-2. Run a topic and watch the progress bar advance as `Search #1`, `Search #2`, and `Found X sources` appear in the live status box before the PDF/Markdown buttons render.
 
 <ElicitationsGroup message="Next refinements for the progress tracker:">
   <Elicitation label="Show source URLs live" query="Update the live search feed in app.py to list the exact article titles and clickable URLs found during each DuckDuckGo search."/>
