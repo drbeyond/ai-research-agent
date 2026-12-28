@@ -385,8 +385,3 @@ if start_btn:
 
 ### Verify It Works
 
-<ElicitationsGroup message="Next refinements for the progress tracker:">
-  <Elicitation label="Show source URLs live" query="Update the live search feed in app.py to list the exact article titles and clickable URLs found during each DuckDuckGo search."/>
-  <Elicitation label="Add elapsed timer" query="Add a live elapsed seconds counter next to the progress bar in app.py."/>
-  <Elicitation label="Persist report on rerun" query="Store the generated report and PDF bytes in st.session_state so downloading PDF does not clear the screen."/>
-</ElicitationsGroup>
