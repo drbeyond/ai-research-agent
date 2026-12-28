@@ -1,0 +1,5 @@
+streamlit>=1.40.0
+crewai>=0.100.0
+duckduckgo-search>=7.0.0
+litellm>=1.55.0
+python-dotenv>=1.0.0
