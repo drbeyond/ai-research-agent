@@ -9,6 +9,7 @@ import streamlit as st
 from crewai import Agent, Crew, LLM, Task
 from crewai.tools import tool
 from fpdf import FPDF
+from fpdf.errors import FPDFException
 
 try:
     from ddgs import DDGS
@@ -71,7 +72,7 @@ def build_search_tool(event_queue: queue.Queue):
 
     @tool("DuckDuckGo Search")
     def duckduckgo_search(query: str) -> str:
-        """Searches the web using DuckDuckGo and returns relevant titles, snippets, and URLs."""
+        """Searches the web using DuckDuckGo and returns relevant titles, URLs, and snippets."""
         event_queue.put({"type": "search_start", "query": query})
         try:
             with DDGS() as ddgs:
@@ -158,18 +159,44 @@ def _pdf_safe_text(text: str) -> str:
     return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
+def _break_long_tokens(text: str, max_token_len: int = 60) -> str:
+    """Inserts soft breaks inside overly long unbroken strings (e.g., URLs) for fpdf2."""
+    parts = []
+    for token in text.split(" "):
+        if len(token) > max_token_len:
+            chunks = [token[i : i + max_token_len] for i in range(0, len(token), max_token_len)]
+            parts.append(" ".join(chunks))
+        else:
+            parts.append(token)
+    return " ".join(parts)
+
+
+def _safe_multi_cell(pdf: FPDF, h: float, text: str) -> None:
+    """Writes a multi_cell safely from the left margin with an FPDFException fallback."""
+    pdf.set_x(pdf.l_margin)
+    prepared = _break_long_tokens(_pdf_safe_text(text))
+    if not prepared.strip():
+        return
+    try:
+        pdf.multi_cell(0, h, prepared)
+    except FPDFException:
+        pdf.set_x(pdf.l_margin)
+        pdf.write(h, prepared.replace("\n", " "))
+        pdf.ln(h)
+
+
 def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
     pdf.set_font("Helvetica", "B", 16)
-    pdf.multi_cell(0, 9, _pdf_safe_text(f"Research Report: {topic}"))
+    _safe_multi_cell(pdf, 9, f"Research Report: {topic}")
     pdf.ln(2)
 
     pdf.set_font("Helvetica", "I", 10)
     pdf.set_text_color(100, 116, 139)
-    pdf.multi_cell(0, 6, _pdf_safe_text(f"Generated via: {model_used}"))
+    _safe_multi_cell(pdf, 6, f"Generated via: {model_used}")
     pdf.set_text_color(0, 0, 0)
     pdf.ln(4)
 
@@ -180,22 +207,28 @@ def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
             pdf.ln(3)
             continue
 
+        if set(line) <= set("-_*="):
+            pdf.ln(2)
+            continue
+        line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", line)
+        line = line.replace("`", "")
+
         if line.startswith("### "):
             pdf.set_font("Helvetica", "B", 12)
-            pdf.multi_cell(0, 7, _pdf_safe_text(line[4:]))
+            _safe_multi_cell(pdf, 7, line[4:])
             pdf.set_font("Helvetica", "", 11)
         elif line.startswith("## "):
             pdf.set_font("Helvetica", "B", 13)
-            pdf.multi_cell(0, 8, _pdf_safe_text(line[3:]))
+            _safe_multi_cell(pdf, 8, line[3:])
             pdf.set_font("Helvetica", "", 11)
         elif line.startswith("# "):
             pdf.set_font("Helvetica", "B", 15)
-            pdf.multi_cell(0, 9, _pdf_safe_text(line[2:]))
+            _safe_multi_cell(pdf, 9, line[2:])
             pdf.set_font("Helvetica", "", 11)
         else:
             clean_line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
             clean_line = re.sub(r"\*(.*?)\*", r"\1", clean_line)
-            pdf.multi_cell(0, 6, _pdf_safe_text(clean_line))
+            _safe_multi_cell(pdf, 6, clean_line)
 
     output = pdf.output()
     return bytes(output) if isinstance(output, (bytearray, bytes)) else output.encode("latin-1")
@@ -402,53 +435,4 @@ if start_btn:
     if result:
         report_text = str(result)
         slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
-        pdf_bytes = build_report_pdf(topic, used_model, report_text)
-        progress_bar.progress(100, text="Complete!")
-
-        email_status = None
-        if send_email_toggle:
-            ok, msg = send_report_email(recipient_email.strip(), topic, used_model, report_text, pdf_bytes, slug)
-            email_status = (ok, msg)
-
-        st.session_state["report_data"] = {
-            "topic": topic,
-            "model": used_model,
-            "search_count": search_count,
-            "report_text": report_text,
-            "pdf_bytes": pdf_bytes,
-            "slug": slug,
-            "email_status": email_status,
-        }
-
-# ------------------------------------------------------------------
-# 7. RENDER PERSISTED REPORT & DOWNLOADS
-# ------------------------------------------------------------------
-data = st.session_state.get("report_data")
-if data:
-    st.success(f"Generated using `{data['model']}` ({data['search_count']} DuckDuckGo searches)")
-    if data.get("email_status"):
-        ok, msg = data["email_status"]
-        (st.info if ok else st.warning)(msg)
-
-    st.markdown('<div class="report-card">', unsafe_allow_html=True)
-    st.markdown(data["report_text"])
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        st.download_button(
-            label="📄 Download Report (.pdf)",
-            data=data["pdf_bytes"],
-            file_name=f"{data['slug']}_report.pdf",
-            mime="application/pdf",
-            type="primary",
-            use_container_width=True,
-        )
-    with dl_col2:
-        st.download_button(
-            label="📥 Download Report (.md)",
-            data=data["report_text"],
-            file_name=f"{data['slug']}_report.md",
-            mime="text/markdown",
-            use_container_width=True,
-        )
+        pdf_bytes = build_report_pdf
