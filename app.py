@@ -66,6 +66,8 @@ FALLBACK_MODELS = [
     "gemini/gemini-3.8-flash",
 ]
 
+URL_PATTERN = re.compile(r"https?://[^\s\)\]>]+")
+
 
 def build_search_tool(event_queue: queue.Queue):
     """Creates a DuckDuckGo tool that pushes live search events to the UI queue."""
@@ -185,6 +187,53 @@ def _safe_multi_cell(pdf: FPDF, h: float, text: str) -> None:
         pdf.ln(h)
 
 
+def _extract_urls(text: str) -> list[str]:
+    return [u.rstrip(".,;:") for u in URL_PATTERN.findall(text)]
+
+
+def _render_source_line(pdf: FPDF, line: str, h: float = 6) -> None:
+    """Renders a line in the Sources section with clickable http/https links."""
+    pdf.set_x(pdf.l_margin)
+
+    normalized = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 - \2", line)
+    normalized = normalized.replace("`", "")
+    urls = _extract_urls(normalized)
+
+    if not urls:
+        _safe_multi_cell(pdf, h, normalized)
+        return
+
+    first_url = urls[0]
+    idx = normalized.find(first_url)
+    prefix = _pdf_safe_text(normalized[:idx])
+    if prefix:
+        pdf.set_font("Helvetica", "", 11)
+        pdf.set_text_color(30, 41, 59)
+        try:
+            pdf.write(h, _break_long_tokens(prefix, max_token_len=60))
+        except FPDFException:
+            pdf.set_x(pdf.l_margin)
+            pdf.write(h, prefix.replace("\n", " "))
+
+    for u_idx, raw_url in enumerate(urls):
+        safe_url = _pdf_safe_text(raw_url)
+        display_url = _break_long_tokens(safe_url, max_token_len=65)
+        pdf.set_font("Helvetica", "U", 10.5)
+        pdf.set_text_color(37, 99, 235)
+        try:
+            pdf.write(h, display_url, link=raw_url)
+        except FPDFException:
+            pdf.set_x(pdf.l_margin)
+            pdf.write(h, safe_url[:65], link=raw_url)
+        if u_idx < len(urls) - 1:
+            pdf.set_text_color(30, 41, 59)
+            pdf.write(h, "  ")
+
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_font("Helvetica", "", 11)
+    pdf.ln(h + 1)
+
+
 def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
@@ -200,7 +249,9 @@ def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     pdf.set_text_color(0, 0, 0)
     pdf.ln(4)
 
+    in_sources_section = False
     pdf.set_font("Helvetica", "", 11)
+
     for raw_line in report_text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -210,22 +261,25 @@ def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
         if set(line) <= set("-_*="):
             pdf.ln(2)
             continue
-        line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", line)
-        line = line.replace("`", "")
 
-        if line.startswith("### "):
-            pdf.set_font("Helvetica", "B", 12)
-            _safe_multi_cell(pdf, 7, line[4:])
+        heading_match = re.match(r"^(#{1,4})\s+(.+)$", line)
+        if heading_match:
+            hashes, heading_text = heading_match.groups()
+            clean_heading = re.sub(r"\*\*(.*?)\*\*", r"\1", heading_text).replace("`", "")
+            in_sources_section = bool(re.search(r"\b(sources?|references?)\b", clean_heading, re.I))
+
+            size_map = {1: (15, 9), 2: (13, 8), 3: (12, 7), 4: (11, 7)}
+            font_size, cell_h = size_map.get(len(hashes), (11, 7))
+            pdf.set_font("Helvetica", "B", font_size)
+            _safe_multi_cell(pdf, cell_h, clean_heading)
             pdf.set_font("Helvetica", "", 11)
-        elif line.startswith("## "):
-            pdf.set_font("Helvetica", "B", 13)
-            _safe_multi_cell(pdf, 8, line[3:])
-            pdf.set_font("Helvetica", "", 11)
-        elif line.startswith("# "):
-            pdf.set_font("Helvetica", "B", 15)
-            _safe_multi_cell(pdf, 9, line[2:])
-            pdf.set_font("Helvetica", "", 11)
+            continue
+
+        if in_sources_section or _extract_urls(line):
+            _render_source_line(pdf, line, h=6)
         else:
+            line = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", line)
+            line = line.replace("`", "")
             clean_line = re.sub(r"\*\*(.*?)\*\*", r"\1", line)
             clean_line = re.sub(r"\*(.*?)\*", r"\1", clean_line)
             _safe_multi_cell(pdf, 6, clean_line)
@@ -435,4 +489,53 @@ if start_btn:
     if result:
         report_text = str(result)
         slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
-        pdf_bytes = build_report_pdf
+        pdf_bytes = build_report_pdf(topic, used_model, report_text)
+        progress_bar.progress(100, text="Complete!")
+
+        email_status = None
+        if send_email_toggle:
+            ok, msg = send_report_email(recipient_email.strip(), topic, used_model, report_text, pdf_bytes, slug)
+            email_status = (ok, msg)
+
+        st.session_state["report_data"] = {
+            "topic": topic,
+            "model": used_model,
+            "search_count": search_count,
+            "report_text": report_text,
+            "pdf_bytes": pdf_bytes,
+            "slug": slug,
+            "email_status": email_status,
+        }
+
+# ------------------------------------------------------------------
+# 7. RENDER PERSISTED REPORT & DOWNLOADS
+# ------------------------------------------------------------------
+data = st.session_state.get("report_data")
+if data:
+    st.success(f"Generated using `{data['model']}` ({data['search_count']} DuckDuckGo searches)")
+    if data.get("email_status"):
+        ok, msg = data["email_status"]
+        (st.info if ok else st.warning)(msg)
+
+    st.markdown('<div class="report-card">', unsafe_allow_html=True)
+    st.markdown(data["report_text"])
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            label="📄 Download Report (.pdf)",
+            data=data["pdf_bytes"],
+            file_name=f"{data['slug']}_report.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+    with dl_col2:
+        st.download_button(
+            label="📥 Download Report (.md)",
+            data=data["report_text"],
+            file_name=f"{data['slug']}_report.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
