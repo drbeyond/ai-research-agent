@@ -1,0 +1,64 @@
+name: Background Research Agent
+
+on:
+  schedule:
+    - cron: "0 3 * * 1" # Mondays 03:00 UTC (08:00 PKT)
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Research topic"
+        required: true
+        default: "Solid-state battery adoption in 2026"
+      tone:
+        description: "Writing tone"
+        required: false
+        default: "Sharp & Analytical (Journalistic/Editorial)"
+      recipient_email:
+        description: "Override recipient email (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  research-and-email:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run CrewAI agent and email PDF
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          DEFAULT_RECIPIENT: ${{ secrets.REPORT_RECIPIENT_EMAIL }}
+        run: |
+          TOPIC="${{ inputs.topic || 'AI regulation and enterprise adoption in 2026' }}"
+          TONE="${{ inputs.tone || 'Sharp & Analytical (Journalistic/Editorial)' }}"
+          RECIPIENT="${{ inputs.recipient_email || env.DEFAULT_RECIPIENT }}"
+          python scripts/run_research_job.py \
+            --topic "$TOPIC" \
+            --tone "$TONE" \
+            --recipient "$RECIPIENT"
+
+      - name: Upload generated report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: research-report
+          path: artifacts/*
+          retention-days: 14
