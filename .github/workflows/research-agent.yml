@@ -24,7 +24,7 @@ permissions:
 jobs:
   research-and-email:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run CrewAI agent and email PDF
+      - name: Run CrewAI agent and email PDF(s)
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
@@ -46,17 +46,26 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
           DEFAULT_RECIPIENT: ${{ secrets.REPORT_RECIPIENT_EMAIL }}
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TOPIC: ${{ inputs.topic }}
           INPUT_TONE: ${{ inputs.tone }}
           INPUT_RECIPIENT: ${{ inputs.recipient_email }}
         run: |
-          TOPIC="${INPUT_TOPIC:-AI regulation and enterprise adoption in 2026}"
           TONE="${INPUT_TONE:-Sharp & Analytical (Journalistic/Editorial)}"
           RECIPIENT="${INPUT_RECIPIENT:-$DEFAULT_RECIPIENT}"
-          python scripts/run_research_job.py \
-            --topic "$TOPIC" \
-            --tone "$TONE" \
-            --recipient "$RECIPIENT"
+
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            python scripts/run_research_job.py \
+              --topics-file "topics.txt" \
+              --tone "$TONE" \
+              --recipient "$RECIPIENT"
+          else
+            TOPIC="${INPUT_TOPIC:-AI regulation and enterprise adoption in 2026}"
+            python scripts/run_research_job.py \
+              --topic "$TOPIC" \
+              --tone "$TONE" \
+              --recipient "$RECIPIENT"
+          fi
 
       - name: Upload generated report artifacts
         if: always()
