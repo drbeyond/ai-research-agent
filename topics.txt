@@ -1,0 +1,4 @@
+# One research topic per line (used on scheduled runs)
+Solid-state battery adoption in 2026
+AI regulation and enterprise adoption in 2026
+Teen digital mental wellness platforms in South Asia
