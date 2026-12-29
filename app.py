@@ -1,15 +1,22 @@
 import os
-import re
 import queue
+import re
+import smtplib
 import threading
+from email.message import EmailMessage
+
 import streamlit as st
-from fpdf import FPDF
-from duckduckgo_search import DDGS
-from crewai import Agent, Task, Crew, LLM
+from crewai import Agent, Crew, LLM, Task
 from crewai.tools import tool
+from fpdf import FPDF
+
+try:
+    from ddgs import DDGS
+except ImportError:
+    from duckduckgo_search import DDGS
 
 # ------------------------------------------------------------------
-# 1. PAGE CONFIG & CUSTOM CSS (Beautiful UI)
+# 1. PAGE CONFIG & CUSTOM CSS
 # ------------------------------------------------------------------
 st.set_page_config(
     page_title="Helium Research Agent",
@@ -58,8 +65,10 @@ FALLBACK_MODELS = [
     "gemini/gemini-3.8-flash",
 ]
 
+
 def build_search_tool(event_queue: queue.Queue):
     """Creates a DuckDuckGo tool that pushes live search events to the UI queue."""
+
     @tool("DuckDuckGo Search")
     def duckduckgo_search(query: str) -> str:
         """Searches the web using DuckDuckGo and returns relevant titles, snippets, and URLs."""
@@ -86,6 +95,7 @@ def build_search_tool(event_queue: queue.Queue):
 
     return duckduckgo_search
 
+
 def run_research_crew(
     topic: str,
     tone: str,
@@ -98,12 +108,7 @@ def run_research_crew(
     os.environ["GOOGLE_API_KEY"] = api_key
 
     search_tool = build_search_tool(event_queue)
-
-    llm = LLM(
-        model=model_name,
-        api_key=api_key,
-        temperature=0.7,
-    )
+    llm = LLM(model=model_name, api_key=api_key, temperature=0.7)
 
     researcher = Agent(
         role="Senior Investigative Journalist & Researcher",
@@ -136,31 +141,22 @@ def run_research_crew(
         agent=researcher,
     )
 
-    crew = Crew(
-        agents=[researcher],
-        tasks=[research_task],
-        verbose=False,
-    )
-
+    crew = Crew(agents=[researcher], tasks=[research_task], verbose=False)
     return crew.kickoff()
 
+
 # ------------------------------------------------------------------
-# 3. PDF GENERATOR (fpdf2, safe ASCII/Latin-1 normalization)
+# 3. PDF GENERATOR & EMAIL HELPER
 # ------------------------------------------------------------------
 def _pdf_safe_text(text: str) -> str:
     replacements = {
-        "\u2014": "-",
-        "\u2013": "-",
-        "\u2018": "'",
-        "\u2019": "'",
-        "\u201c": '"',
-        "\u201d": '"',
-        "\u2022": "-",
-        "\u2026": "...",
+        "\u2014": "-", "\u2013": "-", "\u2018": "'", "\u2019": "'",
+        "\u201c": '"', "\u201d": '"', "\u2022": "-", "\u2026": "...",
     }
     for src, dst in replacements.items():
         text = text.replace(src, dst)
     return text.encode("latin-1", errors="replace").decode("latin-1")
+
 
 def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     pdf = FPDF()
@@ -204,9 +200,50 @@ def build_report_pdf(topic: str, model_used: str, report_text: str) -> bytes:
     output = pdf.output()
     return bytes(output) if isinstance(output, (bytearray, bytes)) else output.encode("latin-1")
 
+
+def send_report_email(
+    recipient_email: str,
+    topic: str,
+    model_used: str,
+    report_md: str,
+    pdf_bytes: bytes,
+    slug: str,
+) -> tuple[bool, str]:
+    smtp_host = st.secrets.get("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(st.secrets.get("SMTP_PORT", 587))
+    smtp_user = st.secrets.get("SMTP_USER", "")
+    smtp_pass = st.secrets.get("SMTP_APP_PASSWORD", "")
+
+    if not (smtp_user and smtp_pass):
+        return False, "Missing SMTP_USER or SMTP_APP_PASSWORD in Streamlit Secrets."
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Research Report: {topic}"
+    msg["From"] = smtp_user
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Your research report on '{topic}' is ready.\n\n"
+        f"Model used: {model_used}\n"
+        f"Markdown and PDF versions are attached."
+    )
+    msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=f"{slug}_report.pdf")
+    msg.add_attachment(report_md.encode("utf-8"), maintype="text", subtype="markdown", filename=f"{slug}_report.md")
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+        return True, f"Sent report to {recipient_email}."
+    except Exception as exc:
+        return False, f"Email failed: {exc}"
+
+
 # ------------------------------------------------------------------
-# 4. SIDEBAR (API Key & Settings)
+# 4. SIDEBAR & SESSION STATE
 # ------------------------------------------------------------------
+st.session_state.setdefault("report_data", None)
+
 with st.sidebar:
     st.header("⚙️ Settings")
 
@@ -220,7 +257,7 @@ with st.sidebar:
         "Gemini API Key",
         value=secret_key,
         type="password",
-        help="Get a free key from Google AI Studio (aistudio.google.com)."
+        help="Get a key from Google AI Studio (aistudio.google.com).",
     )
 
     writing_tone = st.selectbox(
@@ -229,8 +266,15 @@ with st.sidebar:
             "Conversational & Insightful (Blog/Feature)",
             "Sharp & Analytical (Journalistic/Editorial)",
             "Clear & Approachable (Beginner's Guide)",
-            "Executive Brief (Direct & Concise)"
-        ]
+            "Executive Brief (Direct & Concise)",
+        ],
+    )
+
+    send_email_toggle = st.checkbox("Email PDF + Markdown on completion")
+    recipient_email = st.text_input(
+        "Recipient Email",
+        placeholder="name@example.com",
+        disabled=not send_email_toggle,
     )
 
     st.divider()
@@ -238,7 +282,7 @@ with st.sidebar:
     st.caption(f"🟢 Primary: `{PRIMARY_MODEL}`")
     st.caption(f"🟡 Fallbacks: `{' -> '.join(FALLBACK_MODELS)}`")
     st.caption("🌐 Search: DuckDuckGo (Free, no key needed)")
-    st.caption("📄 Export: PDF + Markdown")
+    st.caption("⏱️ Background: GitHub Actions workflow included")
 
 # ------------------------------------------------------------------
 # 5. MAIN UI
@@ -246,14 +290,14 @@ with st.sidebar:
 st.markdown('<div class="main-title">Helium Research Agent</div>', unsafe_allow_html=True)
 st.markdown(
     '<div class="subtitle">Drop a topic below. Your CrewAI agent searches the live web and writes a crisp, human-style report.</div>',
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
 col1, col2 = st.columns([4, 1], vertical_alignment="bottom")
 with col1:
     topic = st.text_input(
         "What do you want to research?",
-        placeholder="e.g., How solid-state batteries are changing electric vehicles in 2026"
+        placeholder="e.g., How solid-state batteries are changing electric vehicles in 2026",
     )
 with col2:
     start_btn = st.button("🚀 Generate Report", type="primary", use_container_width=True)
@@ -268,11 +312,14 @@ if start_btn:
     if not topic.strip():
         st.warning("Please enter a research topic first.")
         st.stop()
+    if send_email_toggle and not recipient_email.strip():
+        st.warning("Enter a recipient email address or uncheck email delivery.")
+        st.stop()
 
     model_chain = [PRIMARY_MODEL, *FALLBACK_MODELS]
     fallback_triggers = [
         "429", "quota", "rate", "limit", "resource_exhausted",
-        "unavailable", "not found", "not_found", "404", "unsupported", "invalid argument"
+        "unavailable", "not found", "not_found", "404", "unsupported", "invalid argument",
     ]
 
     progress_bar = st.progress(5, text="Preparing research agent...")
@@ -354,34 +401,54 @@ if start_btn:
 
     if result:
         report_text = str(result)
-        safe_slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
+        slug = re.sub(r"[^a-z0-9]+", "_", topic.lower()).strip("_")[:35] or "research"
         pdf_bytes = build_report_pdf(topic, used_model, report_text)
         progress_bar.progress(100, text="Complete!")
 
-        st.success(f"Generated using `{used_model}` ({search_count} DuckDuckGo searches)")
+        email_status = None
+        if send_email_toggle:
+            ok, msg = send_report_email(recipient_email.strip(), topic, used_model, report_text, pdf_bytes, slug)
+            email_status = (ok, msg)
 
-        st.markdown('<div class="report-card">', unsafe_allow_html=True)
-        st.markdown(report_text)
-        st.markdown('</div>', unsafe_allow_html=True)
+        st.session_state["report_data"] = {
+            "topic": topic,
+            "model": used_model,
+            "search_count": search_count,
+            "report_text": report_text,
+            "pdf_bytes": pdf_bytes,
+            "slug": slug,
+            "email_status": email_status,
+        }
 
-        dl_col1, dl_col2 = st.columns(2)
-        with dl_col1:
-            st.download_button(
-                label="📄 Download Report (.pdf)",
-                data=pdf_bytes,
-                file_name=f"{safe_slug}_report.pdf",
-                mime="application/pdf",
-                type="primary",
-                use_container_width=True,
-            )
-        with dl_col2:
-            st.download_button(
-                label="📥 Download Report (.md)",
-                data=report_text,
-                file_name=f"{safe_slug}_report.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
+# ------------------------------------------------------------------
+# 7. RENDER PERSISTED REPORT & DOWNLOADS
+# ------------------------------------------------------------------
+data = st.session_state.get("report_data")
+if data:
+    st.success(f"Generated using `{data['model']}` ({data['search_count']} DuckDuckGo searches)")
+    if data.get("email_status"):
+        ok, msg = data["email_status"]
+        (st.info if ok else st.warning)(msg)
 
-### Verify It Works
+    st.markdown('<div class="report-card">', unsafe_allow_html=True)
+    st.markdown(data["report_text"])
+    st.markdown('</div>', unsafe_allow_html=True)
 
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            label="📄 Download Report (.pdf)",
+            data=data["pdf_bytes"],
+            file_name=f"{data['slug']}_report.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+    with dl_col2:
+        st.download_button(
+            label="📥 Download Report (.md)",
+            data=data["report_text"],
+            file_name=f"{data['slug']}_report.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
